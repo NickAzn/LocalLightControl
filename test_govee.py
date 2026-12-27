@@ -22,6 +22,12 @@ from govee_lan import (
     load_config,
     resolve_role_devices,
 )
+from screen_capture import (
+    BACKEND_CHOICES,
+    CaptureBackendError,
+    create_capturer,
+    is_wayland_session,
+)
 
 x_len = 3
 y_len = 3
@@ -112,22 +118,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--interval",
         type=float,
         default=0.04,
-        help="Seconds between screen capture frames (default: 0.04, ~25 FPS).",
+        help="Target seconds between screen capture frames (default: 0.04, ~25 FPS).",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=BACKEND_CHOICES,
+        default="auto",
+        help=(
+            "Screen capture backend (default: auto; prefers PipeWire portal on "
+            "Wayland/Bazzite/KDE and mss on X11/Windows/macOS)."
+        ),
+    )
+    parser.add_argument(
+        "--show-fps",
+        action="store_true",
+        help="Print average capture FPS and frame time every 2 seconds.",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-
-    try:
-        from PIL import ImageGrab
-    except ImportError:
-        print(
-            "Error: Pillow is required for screen capture. Install it with: pip install pillow",
-            file=sys.stderr,
-        )
-        return 1
 
     targets = resolve_light_targets(
         config_path=args.config,
@@ -142,42 +153,85 @@ def main(argv: list[str] | None = None) -> int:
         print("No active lights configured or discovered. Exiting.", file=sys.stderr)
         return 1
 
+    try:
+        capturer = create_capturer(width=x_len, height=y_len, preferred=args.backend)
+    except CaptureBackendError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Using screen capture backend: {capturer.name}")
+    if capturer.name == "pillow" and is_wayland_session():
+        print(
+            "Tip: Pillow ImageGrab is slow on KDE Wayland (Bazzite) because it spawns "
+            "Spectacle per frame. For fast native capture, run with system Python "
+            "(or a venv created with --system-site-packages) where python3-gobject and "
+            "pipewire-gstreamer are available, and use '--backend pipewire'."
+        )
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        for ip in active_ips:
-            sock.sendto(enable_razer_msg(), (ip, CONTROL_PORT))
+        with capturer:
+            for ip in active_ips:
+                sock.sendto(enable_razer_msg(), (ip, CONTROL_PORT))
 
-        print("\nSync started. Press Ctrl+C to stop and disable Razer/DreamView mode.")
-        previous_top_color = [255, 255, 255]
-        warned_black_frame = False
+            print("\nSync started. Press Ctrl+C to stop and disable Razer/DreamView mode.")
+            previous_top_color = [255, 255, 255]
+            warned_black_frame = False
+            interval = max(0.0, args.interval)
+            next_frame = time.monotonic()
 
-        while True:
-            time.sleep(args.interval)
-            screenshot = ImageGrab.grab()
-            screenshot = screenshot.resize([x_len, y_len], reducing_gap=8)
-            pixels = screenshot.load()
-            colors = construct_edge_pixels(pixels, width=x_len, height=y_len)
+            stats_start = next_frame
+            stats_frames = 0
+            stats_grab_time = 0.0
 
-            if not warned_black_frame and all(c == 0 for c in colors):
-                print(
-                    "Warning: Screen capture returned all-black pixels "
-                    "(this can happen with DRM content, HDR, or Wayland)."
-                )
-                warned_black_frame = True
+            while True:
+                now = time.monotonic()
+                if now < next_frame:
+                    time.sleep(next_frame - now)
 
-            color_packet = create_dream_view_packet(colors)
-            top_pixel = list(pixels[x_len // 2, 0])[:3]
-            top_color = [c // 2 for c in top_pixel]
-            new_top_color = [(top_color[i] + previous_top_color[i]) // 2 for i in range(3)]
-            top_color_packet = create_dream_view_packet(new_top_color)
-            previous_top_color = top_color
+                grab_start = time.monotonic()
+                pixels = capturer.grab()
+                grab_elapsed = time.monotonic() - grab_start
 
-            if desk_light_ip:
-                sock.sendto(color_msg(color_packet), (desk_light_ip, CONTROL_PORT))
-            if backlight_ip:
-                sock.sendto(color_msg(color_packet), (backlight_ip, CONTROL_PORT))
-            if top_light_ip:
-                sock.sendto(color_msg(top_color_packet), (top_light_ip, CONTROL_PORT))
+                colors = construct_edge_pixels(pixels, width=x_len, height=y_len)
+
+                if not warned_black_frame and all(c == 0 for c in colors):
+                    print(
+                        "Warning: Screen capture returned all-black pixels "
+                        "(this can happen with DRM content, HDR, or Wayland permissions)."
+                    )
+                    warned_black_frame = True
+
+                color_packet = create_dream_view_packet(colors)
+                top_pixel = list(pixels[x_len // 2, 0])[:3]
+                top_color = [c // 2 for c in top_pixel]
+                new_top_color = [(top_color[i] + previous_top_color[i]) // 2 for i in range(3)]
+                top_color_packet = create_dream_view_packet(new_top_color)
+                previous_top_color = top_color
+
+                if desk_light_ip:
+                    sock.sendto(color_msg(color_packet), (desk_light_ip, CONTROL_PORT))
+                if backlight_ip:
+                    sock.sendto(color_msg(color_packet), (backlight_ip, CONTROL_PORT))
+                if top_light_ip:
+                    sock.sendto(color_msg(top_color_packet), (top_light_ip, CONTROL_PORT))
+
+                frame_end = time.monotonic()
+                next_frame = max(next_frame + interval, frame_end)
+
+                if args.show_fps:
+                    stats_frames += 1
+                    stats_grab_time += grab_elapsed
+                    elapsed = frame_end - stats_start
+                    if elapsed >= 2.0:
+                        fps = stats_frames / elapsed
+                        avg_ms = (stats_grab_time / stats_frames) * 1000.0
+                        print(
+                            f"[{capturer.name}] {fps:.1f} FPS (avg grab: {avg_ms:.1f} ms)"
+                        )
+                        stats_start = frame_end
+                        stats_frames = 0
+                        stats_grab_time = 0.0
     except KeyboardInterrupt:
         print("\nStopping sync...")
     finally:
