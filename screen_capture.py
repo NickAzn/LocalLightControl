@@ -173,6 +173,70 @@ def extract_rgb_grid_from_buffer(
     return grid
 
 
+def area_average_to_grid(
+    buffer: bytes | bytearray | memoryview,
+    src_width: int,
+    src_height: int,
+    grid_width: int = 3,
+    grid_height: int = 3,
+    stride: int | None = None,
+    bytes_per_pixel: int = 4,
+    bgr: bool = False,
+) -> PixelGrid:
+    """Average every pixel within each grid cell from an intermediate raw buffer.
+
+    Used by PipeWirePortalCapturer to avoid the spatial aliasing flicker caused by
+    GStreamer videoscale jumping directly from 1080p/4K down to 3x3 with bilinear
+    interpolation.
+    """
+    if src_width <= 0 or src_height <= 0:
+        raise ValueError(f"Invalid source dimensions: {src_width}x{src_height}")
+    if grid_width <= 0 or grid_height <= 0:
+        raise ValueError(f"Invalid grid dimensions: {grid_width}x{grid_height}")
+    if bytes_per_pixel not in (3, 4):
+        raise ValueError(f"Unsupported bytes_per_pixel: {bytes_per_pixel}")
+
+    row_stride = stride if stride is not None else len(buffer) // src_height
+    min_row_bytes = src_width * bytes_per_pixel
+    if row_stride < min_row_bytes:
+        raise ValueError(
+            f"Row stride {row_stride} is smaller than width * bytes_per_pixel ({min_row_bytes})"
+        )
+    min_total = row_stride * (src_height - 1) + min_row_bytes
+    if len(buffer) < min_total:
+        raise ValueError(f"Buffer too small: got {len(buffer)}, need at least {min_total}")
+
+    grid: PixelGrid = {}
+    for gy in range(grid_height):
+        y_start = (gy * src_height) // grid_height
+        y_end = max(y_start + 1, ((gy + 1) * src_height) // grid_height)
+        for gx in range(grid_width):
+            x_start = (gx * src_width) // grid_width
+            x_end = max(x_start + 1, ((gx + 1) * src_width) // grid_width)
+
+            r_sum = 0
+            g_sum = 0
+            b_sum = 0
+            count = 0
+            for y in range(y_start, y_end):
+                row_off = y * row_stride
+                for x in range(x_start, x_end):
+                    idx = row_off + x * bytes_per_pixel
+                    if bgr:
+                        b_sum += buffer[idx]
+                        g_sum += buffer[idx + 1]
+                        r_sum += buffer[idx + 2]
+                    else:
+                        r_sum += buffer[idx]
+                        g_sum += buffer[idx + 1]
+                        b_sum += buffer[idx + 2]
+                    count += 1
+
+            grid[(gx, gy)] = (r_sum // count, g_sum // count, b_sum // count)
+
+    return grid
+
+
 def _load_restore_token(path: Path) -> str | None:
     try:
         token = path.read_text(encoding="utf-8").strip()
@@ -206,7 +270,7 @@ class PillowCapturer:
         self.height = height
         self._image_grab = ImageGrab
         self._resample = (
-            Image.Resampling.BILINEAR if hasattr(Image, "Resampling") else Image.BILINEAR
+            Image.Resampling.BICUBIC if hasattr(Image, "Resampling") else Image.BICUBIC
         )
 
     def grab(self) -> PixelGrid:
@@ -520,9 +584,21 @@ class PipeWirePortalCapturer:
         if src.find_property("resend-last") is not None:
             src.set_property("resend-last", True)
 
-        # RGBA ensures 4-byte-aligned rows even for odd widths like 3x3.
+        if scale.find_property("add-borders") is not None:
+            scale.set_property("add-borders", False)
+        if scale.find_property("method") is not None:
+            try:
+                scale.set_property("method", 3)  # lanczos pre-filter before area averaging
+            except Exception:
+                pass
+
+        # Scale to an intermediate size (96x54 for a 3x3 grid) instead of directly to
+        # 3x3 so GStreamer's videoscale does not alias huge regions into a few pixels.
+        # Every pixel inside each cell is then area-averaged in Python.
+        capture_w = self.width * 32
+        capture_h = self.height * 18
         caps = Gst.Caps.from_string(
-            f"video/x-raw,format=RGBA,width={self.width},height={self.height}"
+            f"video/x-raw,format=RGBA,width={capture_w},height={capture_h}"
         )
         capsfilter.set_property("caps", caps)
 
@@ -564,10 +640,12 @@ class PipeWirePortalCapturer:
         if not ok:
             return self._last_grid
         try:
-            grid = extract_rgb_grid_from_buffer(
+            grid = area_average_to_grid(
                 map_info.data,
-                width=frame_w,
-                height=frame_h,
+                src_width=frame_w,
+                src_height=frame_h,
+                grid_width=self.width,
+                grid_height=self.height,
                 bytes_per_pixel=4,
                 bgr=False,
             )

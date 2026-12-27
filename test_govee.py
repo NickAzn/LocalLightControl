@@ -51,6 +51,35 @@ def construct_edge_pixels(pixels: Any, width: int = x_len, height: int = y_len) 
     return colors
 
 
+def smooth_colors(
+    previous: list[float] | None,
+    current: list[int],
+    smoothing: float,
+) -> tuple[list[float], list[int]]:
+    """Apply exponential moving average (EMA) smoothing to flat RGB values.
+
+    ``smoothing`` is in ``[0.0, 1.0)`` where ``0.0`` disables smoothing (instant
+    updates) and higher values blend more of the previous frame for calmer transitions.
+    Returns ``(updated_float_state, rounded_int_rgb_values)``.
+    """
+    if not (0.0 <= smoothing < 1.0):
+        raise ValueError(f"smoothing must be in [0.0, 1.0), got {smoothing}")
+    if previous is None or len(previous) != len(current) or smoothing == 0.0:
+        state = [float(c) for c in current]
+    else:
+        alpha = 1.0 - smoothing
+        state = [prev * smoothing + curr * alpha for prev, curr in zip(previous, current)]
+    rounded = [max(0, min(255, int(round(v)))) for v in state]
+    return state, rounded
+
+
+def colors_changed(previous_sent: list[int] | None, current: list[int], deadband: int) -> bool:
+    """Return True if any RGB channel differs from the last sent frame by >= deadband."""
+    if previous_sent is None or len(previous_sent) != len(current) or deadband <= 0:
+        return True
+    return any(abs(a - b) >= deadband for a, b in zip(previous_sent, current))
+
+
 def resolve_light_targets(
     config_path: Path = DEFAULT_CONFIG_PATH,
     use_discovery: bool = True,
@@ -134,7 +163,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Print average capture FPS and frame time every 2 seconds.",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--smoothing",
+        type=float,
+        default=0.65,
+        help=(
+            "Temporal EMA smoothing factor in [0.0, 1.0) (default: 0.65). "
+            "0.0 disables smoothing; higher values blend more of the previous frame "
+            "for calmer transitions."
+        ),
+    )
+    parser.add_argument(
+        "--deadband",
+        type=int,
+        default=2,
+        help=(
+            "Minimum per-channel RGB change (0-255) required before sending an update "
+            "(default: 2; 0 disables deadband filtering)."
+        ),
+    )
+    args = parser.parse_args(argv)
+    if not (0.0 <= args.smoothing < 1.0):
+        parser.error("--smoothing must be in the range [0.0, 1.0).")
+    if args.deadband < 0 or args.deadband > 255:
+        parser.error("--deadband must be in the range [0, 255].")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -174,8 +227,14 @@ def main(argv: list[str] | None = None) -> int:
             for ip in active_ips:
                 sock.sendto(enable_razer_msg(), (ip, CONTROL_PORT))
 
-            print("\nSync started. Press Ctrl+C to stop and disable Razer/DreamView mode.")
-            previous_top_color = [255, 255, 255]
+            print(
+                f"\nSync started (smoothing={args.smoothing:.2f}, deadband={args.deadband}). "
+                "Press Ctrl+C to stop and disable Razer/DreamView mode."
+            )
+            edge_state: list[float] | None = None
+            last_sent_edge: list[int] | None = None
+            top_state: list[float] | None = None
+            last_sent_top: list[int] | None = None
             warned_black_frame = False
             interval = max(0.0, args.interval)
             next_frame = time.monotonic()
@@ -193,28 +252,34 @@ def main(argv: list[str] | None = None) -> int:
                 pixels = capturer.grab()
                 grab_elapsed = time.monotonic() - grab_start
 
-                colors = construct_edge_pixels(pixels, width=x_len, height=y_len)
+                raw_colors = construct_edge_pixels(pixels, width=x_len, height=y_len)
 
-                if not warned_black_frame and all(c == 0 for c in colors):
+                if not warned_black_frame and all(c == 0 for c in raw_colors):
                     print(
                         "Warning: Screen capture returned all-black pixels "
                         "(this can happen with DRM content, HDR, or Wayland permissions)."
                     )
                     warned_black_frame = True
 
-                color_packet = create_dream_view_packet(colors)
-                top_pixel = list(pixels[x_len // 2, 0])[:3]
-                top_color = [c // 2 for c in top_pixel]
-                new_top_color = [(top_color[i] + previous_top_color[i]) // 2 for i in range(3)]
-                top_color_packet = create_dream_view_packet(new_top_color)
-                previous_top_color = top_color
+                edge_state, colors = smooth_colors(edge_state, raw_colors, args.smoothing)
+                if (desk_light_ip or backlight_ip) and colors_changed(
+                    last_sent_edge, colors, args.deadband
+                ):
+                    color_packet = create_dream_view_packet(colors)
+                    msg = color_msg(color_packet)
+                    if desk_light_ip:
+                        sock.sendto(msg, (desk_light_ip, CONTROL_PORT))
+                    if backlight_ip:
+                        sock.sendto(msg, (backlight_ip, CONTROL_PORT))
+                    last_sent_edge = colors
 
-                if desk_light_ip:
-                    sock.sendto(color_msg(color_packet), (desk_light_ip, CONTROL_PORT))
-                if backlight_ip:
-                    sock.sendto(color_msg(color_packet), (backlight_ip, CONTROL_PORT))
-                if top_light_ip:
+                top_pixel = list(pixels[x_len // 2, 0])[:3]
+                raw_top_color = [c // 2 for c in top_pixel]
+                top_state, top_color = smooth_colors(top_state, raw_top_color, args.smoothing)
+                if top_light_ip and colors_changed(last_sent_top, top_color, args.deadband):
+                    top_color_packet = create_dream_view_packet(top_color)
                     sock.sendto(color_msg(top_color_packet), (top_light_ip, CONTROL_PORT))
+                    last_sent_top = top_color
 
                 frame_end = time.monotonic()
                 next_frame = max(next_frame + interval, frame_end)
@@ -248,11 +313,13 @@ def main(argv: list[str] | None = None) -> int:
 __all__ = [
     "calculate_xor_checksum",
     "color_msg",
+    "colors_changed",
     "construct_edge_pixels",
     "create_dream_view_packet",
     "disable_razer_msg",
     "enable_razer_msg",
     "resolve_light_targets",
+    "smooth_colors",
 ]
 
 if __name__ == "__main__":
